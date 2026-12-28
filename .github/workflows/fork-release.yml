@@ -1,0 +1,84 @@
+# Fork 仓库专用构建与发布工作流：不依赖上游私有签名密钥与旧版本兼容标签，
+# 并行构建 Windows x64 / arm64 正式版压缩包并发布到本仓库 GitHub Releases。
+# 建议标签不要以 v 开头（例如 fork-0.2.5-1），避免误触发上游 release.yml。
+name: fork-release
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 发布标签（建议如 fork-0.2.5-1，避免以 v 开头触发上游 release.yml）
+        required: true
+        default: fork-0.2.5-1
+      title:
+        description: Release 标题（留空则自动使用 DeskGlaze <tag>）
+        required: false
+        default: ""
+      notes:
+        description: 发布说明（留空则使用默认说明）
+        required: false
+        default: ""
+permissions:
+  contents: write
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { os: windows-latest, arch: x64 }
+          - { os: windows-11-arm, arch: arm64 }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: 准备 Rust
+        run: |
+          if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+            Invoke-WebRequest "https://static.rust-lang.org/rustup/dist/aarch64-pc-windows-msvc/rustup-init.exe" -OutFile "$env:RUNNER_TEMP/rustup-init.exe"
+            & "$env:RUNNER_TEMP/rustup-init.exe" -y --profile minimal
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            "$env:USERPROFILE\.cargo\bin" >> $env:GITHUB_PATH
+          }
+      - run: cargo build --release --locked
+      - name: 核对架构
+        run: |
+          $b = [IO.File]::ReadAllBytes("$PWD/target/release/deskglaze.exe")
+          $m = [BitConverter]::ToUInt16($b, [BitConverter]::ToInt32($b, 60) + 4)
+          if ($m -ne @{ x64 = 0x8664; arm64 = 0xAA64 }["${{ matrix.arch }}"]) { throw "exe 的架构不对：$m" }
+      - name: 打包
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          $d = "DeskGlaze"
+          New-Item -ItemType Directory $d | Out-Null
+          Copy-Item target/release/deskglaze.exe, LICENSE, dist/*.cmd $d
+          Compress-Archive $d "DeskGlaze-$env:TAG-${{ matrix.arch }}.zip"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ matrix.arch }}
+          path: DeskGlaze-*.zip
+          if-no-files-found: error
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: zips
+          merge-multiple: true
+      - name: 发布到 GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          TITLE: ${{ inputs.title }}
+          NOTES: ${{ inputs.notes }}
+        run: |
+          TITLE="${TITLE:-DeskGlaze $TAG}"
+          NOTES="${NOTES:-Fork 正式构建包（含顶栏跟随窗口颜色修复）。解压后直接运行 DeskGlaze/deskglaze.exe 即可。}"
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" zips/DeskGlaze-*.zip -R "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" zips/DeskGlaze-*.zip -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$TITLE" --notes "$NOTES"
+          fi
