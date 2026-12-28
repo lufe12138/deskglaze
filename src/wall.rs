@@ -284,35 +284,74 @@ fn decode(path: &str, w: i32, h: i32) -> Option<Vec<u8>> {
 }
 
 /// 一次取几行
-const ROWS: i32 = 3;
-/// 几行像素的代表色。每行按亮度取中位数，避开文字和图标；再取各行里居中的，避开横着的细边：
-/// Edge 地址栏有焦点时，蓝框的上边几乎横贯整个窗口，只看一行会把整条顶栏染蓝
-fn typical(px: &[u8], w: usize) -> Option<u32> {
-    let mid = |mut v: Vec<(u32, u32)>| { if v.is_empty() { return None; } let m = v.len() / 2; Some(*v.select_nth_unstable(m).1) };
-    mid(px.chunks_exact(w * 4).filter_map(|r| mid(r.chunks_exact(4).step_by(7).map(|p| ((lum(p[0] as f32, p[1] as f32, p[2] as f32) * 16.0) as u32, (p[2] as u32) << 16 | (p[1] as u32) << 8 | p[0] as u32)).collect())).collect()).map(|c| c.1)
+pub const ROWS: i32 = 3;
+/// 几行像素里仅在可见水平区间 `spans`（各自向内缩进 2px 避开遮挡边沿）内的代表色：
+/// 每行按亮度取中位数避开文字和图标；再取各行里居中的，避开 Edge 地址栏蓝框这类横贯的细边
+fn typical_in(px: &[u8], w: usize, x0: i32, spans: &[(i32, i32)]) -> Option<u32> {
+    if w == 0 { return None; }
+    let end = x0.saturating_add(w as i32);
+    let mid = |mut v: Vec<(u32, u32)>| {
+        if v.is_empty() { return None; }
+        let m = v.len() / 2;
+        Some(*v.select_nth_unstable(m).1)
+    };
+    let rows: Vec<(u32, u32)> = px.chunks_exact(w * 4).filter_map(|row| {
+        let mut v: Vec<(u32, u32)> = Vec::new();
+        for &(l, r) in spans {
+            let a = l.saturating_add(2).max(x0);
+            let b = r.saturating_sub(2).min(end);
+            if b - a < 8 { continue; }
+            let mut x = a;
+            while x < b {
+                let i = ((x - x0) * 4) as usize;
+                let p = &row[i..i + 4];
+                v.push(((lum(p[0] as f32, p[1] as f32, p[2] as f32) * 16.0) as u32, (p[2] as u32) << 16 | (p[1] as u32) << 8 | p[0] as u32));
+                x += 7;
+            }
+        }
+        (v.len() >= 4).then(|| mid(v)).flatten()
+    }).collect();
+    mid(rows).map(|c| c.1)
 }
-/// 屏幕上从 y 开始往下几行像素的代表色
-pub fn row(x: i32, y: i32, w: i32) -> Option<u32> {
-    if w < 32 { return None; }
+/// 屏幕上从 y 开始往下几行里，仅限 spans（屏幕物理坐标区间 [l, r)）内的代表色；总露出宽度不足时返回 None
+pub fn row_spans(y: i32, spans: &[(i32, i32)]) -> Option<u32> {
+    let (mut min_l, mut max_r, mut exposed) = (i32::MAX, i32::MIN, 0i32);
+    for &(l, r) in spans {
+        if r > l {
+            min_l = min_l.min(l);
+            max_r = max_r.max(r);
+            exposed = exposed.saturating_add(r - l);
+        }
+    }
+    let w = max_r.saturating_sub(min_l);
+    if exposed < 32 || w < 32 { return None; }
     unsafe {
         let sd = GetDC(None);
         let md = CreateCompatibleDC(Some(sd));
         let b = CreateCompatibleBitmap(sd, w, ROWS);
         let old = SelectObject(md, b.into());
-        let ok = BitBlt(md, 0, 0, w, ROWS, Some(sd), x, y, SRCCOPY).is_ok();
+        let ok = BitBlt(md, 0, 0, w, ROWS, Some(sd), min_l, y, SRCCOPY).is_ok();
         SelectObject(md, old);
         // 一行就有整个屏幕那么宽，不能用给图标准备的限制
         let px = crate::gfx::dib_any(b, 16384).filter(|_| ok).map(|d| d.2);
         let _ = DeleteObject(b.into());
         let _ = DeleteDC(md);
         ReleaseDC(None, sd);
-        typical(&px?, w as usize)
+        typical_in(&px?, w as usize, min_l, spans)
     }
+}
+
+/// 自检用：屏幕上从 y 开始往下几行像素的代表色
+#[cfg(feature = "shot")]
+pub fn row(x: i32, y: i32, w: i32) -> Option<u32> {
+    if w < 32 { return None; }
+    row_spans(y, &[(x, x.saturating_add(w))])
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn typical(px: &[u8], w: usize) -> Option<u32> { typical_in(px, w, 0, &[(0, w as i32)]) }
     #[test]
     fn thin_lines_do_not_tint() {
         // 一行 100 像素：前 n 个是 a，其余是 b
@@ -412,5 +451,25 @@ mod tests {
         same(&w2, [1600.3, 190.2, 300.0, 120.0], 10.0, 1.5, (org.0 + 7, org.1 - 3));
         // 很小、很扁、圆角占满：没有中间那段也要对
         for (rw, rh, rad) in [(20.0, 20.0, 10.0), (90.0, 140.0, 70.0), (141.0, 140.0, 99.0), (400.0, 16.0, 8.0), (87.5, 140.0, 42.0), (91.0, 60.0, 0.0)] { same(&w2, [10.6, 5.3, rw, rh], rad, 2.0, org); }
+    }
+    #[test]
+    fn row_color_only_samples_exposed_spans() {
+        // 负坐标副屏：整行 200px，中间 120px 是白色浮窗（遮挡），左右各 40px 是目标窗口深色 #202124
+        let x0 = -1920;
+        let mut px = Vec::with_capacity(200 * 4);
+        for i in 0..200 {
+            if (40..160).contains(&i) {
+                px.extend([0xFFu8, 0xFF, 0xFF, 0xFF]);
+            } else {
+                // BGRX for #202124
+                px.extend([0x24u8, 0x21, 0x20, 0xFF]);
+            }
+        }
+        // 整行采样会被中间大浮窗拉成纯白；按露出区间采样准确拿到目标窗口色
+        assert_eq!(typical_in(&px, 200, x0, &[(x0, x0 + 200)]), Some(0xFFFFFF));
+        assert_eq!(typical_in(&px, 200, x0, &[(x0, x0 + 40), (x0 + 160, x0 + 200)]), Some(0x202124));
+        // 露出太窄或为空时返回 None，避免把遮挡物或随机单像素当窗口色
+        assert_eq!(typical_in(&px, 200, x0, &[(x0, x0 + 10)]), None);
+        assert_eq!(typical_in(&px, 200, x0, &[]), None);
     }
 }

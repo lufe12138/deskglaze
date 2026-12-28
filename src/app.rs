@@ -1,5 +1,5 @@
 //! 应用状态与事件处理。
-use crate::bar::{Bar, Hit, Status};
+use crate::bar::{Bar, BarFit, Hit, Status};
 use crate::config::{log, Config, Pin};
 use crate::dock::Dock;
 use crate::fx;
@@ -16,6 +16,7 @@ use std::sync::mpsc::{channel, Sender};
 use std::sync::Mutex;
 use std::time::Instant;
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
 
 pub const T_REFRESH: usize = 1;
 pub const T_CLOCK: usize = 2;
@@ -411,8 +412,6 @@ pub struct App {
     pub fanning: bool,
     /// 有应用在忙但没给进度，进度条正在来回走
     pub busy: bool,
-    /// 前台窗口的位置与最大化状态，变化时才重新判断
-    fit: (isize, bool, [i32; 4]),
     /// 触发角：鼠标在哪个角、停了几拍
     at_corner: (u8, u8),
     pub plugins: crate::plugin::Host,
@@ -599,6 +598,123 @@ fn can_raise_panel(kind: &Kind, view_full: bool) -> bool {
     !view_full && !matches!(kind, Kind::Settings)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum BarExposure {
+    /// 窗口被桌面（Win+D 等）压在下面，实际不可见
+    HiddenByDesktop,
+    /// 窗口在采样行 y 上露出的水平物理像素区间（可能为空：被其他弹窗/浮窗盖住了该行）
+    Visible(Vec<(i32, i32)>),
+}
+
+/// 从可见水平区间 spans 中扣除遮挡区间 [cut_l, cut_r)
+fn subtract_span(spans: &mut Vec<(i32, i32)>, cut_l: i32, cut_r: i32) {
+    if cut_r <= cut_l { return; }
+    let mut out = Vec::with_capacity(spans.len() + 1);
+    for &(l, r) in spans.iter() {
+        if cut_r <= l || cut_l >= r {
+            out.push((l, r));
+        } else {
+            if cut_l > l { out.push((l, cut_l)); }
+            if cut_r < r { out.push((cut_r, r)); }
+        }
+    }
+    *spans = out;
+}
+
+/// 优先采用 DWM 去除隐形边框后的可见矩形；仅当它与 GetWindowRect 偏差合理（未滞后一帧）时生效
+fn pick_visible_rect(wr: RECT, ef: Option<RECT>) -> Option<RECT> {
+    if wr.right <= wr.left || wr.bottom <= wr.top { return None; }
+    let use_ef = ef.filter(|e| {
+        e.right > e.left && e.bottom > e.top
+            && (e.left - wr.left).abs() <= 32 && (wr.right - e.right).abs() <= 32
+            && (e.top - wr.top).abs() <= 32 && (wr.bottom - e.bottom).abs() <= 32
+    });
+    Some(use_ef.unwrap_or(wr))
+}
+
+fn visible_rect(h: HWND) -> Option<RECT> {
+    let mut wr = RECT::default();
+    unsafe { GetWindowRect(h, &mut wr).ok()?; }
+    let mut ef = RECT::default();
+    let ok = unsafe {
+        DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, &mut ef as *mut _ as _, size_of::<RECT>() as u32).is_ok()
+    };
+    pick_visible_rect(wr, ok.then_some(ef))
+}
+
+/// 窗口矩形是否在当前屏幕上真实贴合顶栏（或底栏）并覆盖足够宽度
+fn covers_bar_edge(win: RECT, screen: RECT, edge: i32, low: bool, zoomed: bool) -> bool {
+    let sw = screen.right - screen.left;
+    if sw <= 0 || win.right <= win.left || win.bottom <= win.top { return false; }
+    let ix = win.right.min(screen.right) - win.left.max(screen.left);
+    if ix <= 0 { return false; }
+    let spans_y = if low { win.top < edge - 4 && win.bottom > screen.top } else { win.bottom > edge + 4 && win.top < screen.bottom };
+    if !spans_y { return false; }
+    if zoomed { return ix >= sw / 2; }
+    let touches_edge = if low { win.bottom >= edge - 2 } else { win.top <= edge + 2 };
+    touches_edge && ix >= sw * 95 / 100
+}
+
+/// 计算贴着顶栏（或底栏）内侧的取色起点纵坐标（向下连取 ROWS 行取中位色），并限制在屏幕范围内
+fn bar_sample_y(win: RECT, screen: RECT, edge: i32, low: bool) -> i32 {
+    if screen.bottom <= screen.top { return screen.top; }
+    let y = if low { win.bottom.min(edge) - 4 } else { win.top.max(edge) + 1 };
+    y.clamp(screen.top, (screen.bottom - crate::wall::ROWS).max(screen.top))
+}
+
+/// 仅沿用同样处于「跟随窗口颜色」模式时的上次颜色，不把「加深/纯黑」模式的 0 当作颜色
+fn prev_match_color(over: Option<(u8, u32)>) -> Option<u32> {
+    over.filter(|o| o.0 == 2).map(|o| o.1)
+}
+
+fn is_desktop_window(p: HWND) -> bool {
+    let cls = tasks::class_of(p);
+    if !matches!(cls.as_str(), "Progman" | "WorkerW") { return false; }
+    unsafe {
+        p == GetShellWindow()
+            || FindWindowExW(Some(p), None, w!("SHELLDLL_DefView"), None).is_ok_and(|c| !c.0.is_null())
+    }
+}
+
+fn is_transparent_overlay(p: HWND) -> bool {
+    let ex = unsafe { GetWindowLongW(p, GWL_EXSTYLE) as u32 };
+    if ex & WS_EX_TRANSPARENT.0 != 0 { return true; }
+    if ex & WS_EX_LAYERED.0 != 0 {
+        let (mut alpha, mut flags) = (255u8, LAYERED_WINDOW_ATTRIBUTES_FLAGS(0));
+        if unsafe { GetLayeredWindowAttributes(p, None, Some(&mut alpha), Some(&mut flags)) }.is_ok()
+            && flags.contains(LWA_ALPHA) && alpha == 0
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// 沿 Z 序向上检查窗口 h 在采样行 y 的可见性：
+/// - 若上方存在覆盖本屏的桌面窗口（Progman / 承载 SHELLDLL_DefView 的 WorkerW），说明处于显示桌面（Win+D），返回 HiddenByDesktop；
+/// - 否则扣掉上方可见不透明浮窗/面板在 y 行的遮挡区间，只留下 h 自己露出的水平范围。
+fn bar_window_exposure(h: HWND, win: RECT, screen: RECT, y: i32, bar_hwnd: HWND) -> BarExposure {
+    let mut spans = vec![(win.left.max(screen.left), win.right.min(screen.right))];
+    let mut cur = h;
+    for _ in 0..1024 {
+        let Ok(p) = (unsafe { GetWindow(cur, GW_HWNDPREV) }) else { break };
+        if p.0.is_null() || p == cur { break; }
+        cur = p;
+        if p == bar_hwnd { continue; }
+        if !unsafe { IsWindowVisible(p).as_bool() && !IsIconic(p).as_bool() } { continue; }
+        if tasks::cloaked(p) != 0 || crate::fx::is_faded(p) { continue; }
+        if is_transparent_overlay(p) { continue; }
+        let Some(pr) = visible_rect(p) else { continue };
+        if is_desktop_window(p) && overlaps(pr, screen) {
+            return BarExposure::HiddenByDesktop;
+        }
+        if pr.top < y + crate::wall::ROWS && pr.bottom > y {
+            subtract_span(&mut spans, pr.left, pr.right);
+        }
+    }
+    BarExposure::Visible(spans)
+}
+
 /// 新提顶的窗口，或定时检查时确实遮住感应条的窗口（后者只影响该屏）。
 pub(crate) struct Obstruction {
     hwnd: HWND,
@@ -685,7 +801,7 @@ impl App {
             bar: Bar::new(&g, scale)?, dock: Dock::new(&g, scale)?, pop: None, toast: None, audio: sys::Audio::new(ctl),
             pending_overlays: RefCell::default(),
             top: AppBar::new(top, ABE_TOP), bot: AppBar::new(bot, ABE_BOTTOM), full: false, full_win: 0, pending: false, cfg_unsaved: false, cfg_save_try: 0, look: (0, 0, String::new()), closed_at: None,
-            pop_from: String::new(), pressed: String::new(), win_order: vec![], tray_at: None, tray_menu: None, pending_launch: None, note_opened: vec![], pending_alerts: vec![], tray_drag: None, no_fx: vec![], redo_icon: vec![], fronts: vec![], fanning: false, busy: false, fit: Default::default(), at_corner: (0, 0),
+            pop_from: String::new(), pressed: String::new(), win_order: vec![], tray_at: None, tray_menu: None, pending_launch: None, note_opened: vec![], pending_alerts: vec![], tray_drag: None, no_fx: vec![], redo_icon: vec![], fronts: vec![], fanning: false, busy: false, at_corner: (0, 0),
             plugins, hot: 0, hot_bad: vec![], apps_as: None, apps_next: None, icons_due: false, status_due: false, prefs: None, tall: Default::default(), island: None, osd: None, isle: Default::default(), undo: None, undo_look: None, eq: None, level: Default::default(), lift: Default::default(), lift_at: Instant::now(), apps_geo: Default::default(), panel_nav: Default::default(), panel_in: None, panel_sent: String::new(), panel_wait: None, wheel: 0, dance: false, beating: false, beat_at: Instant::now(), eq2: None, born: Instant::now(),
             sub: None, menu_sub_hwnd: 0, leave: false, eat: false, extra: Default::default(), used: Default::default(), caret: Default::default(), shimmer: Default::default(), loading: Default::default(), glide: Default::default(), seen: Default::default(), note_open: Default::default(), cards: Default::default(), wraps: Default::default(), pack: pack(), arts: vec![], arts_of: vec![], shots: HashMap::new(), shot_i: 0, alt_tab_reg: false, switcher: Default::default(), switcher_cache: None,
             g, cfg, ctl, scale, hz, screen, id, mon, rest: vec![], at: None, listers: vec![], st: Default::default(), room: vec![], spring: None, layers: vec![], start_at: Instant::now(),
@@ -1421,9 +1537,9 @@ impl App {
 
     /// 只在有设置用得到窗口位置时才定时查看
     fn fit_arm(&mut self) {
-        self.fit = Default::default();
         let mut on = self.cfg.bar_max != 0;
         self.each(|a| {
+            a.bar.fit = None;
             if a.cfg.dodge() { on = true } else { a.dock.blocked = false }
             if a.cfg.bar_dodge() { on = true } else { a.bar.blocked = false }
             a.bar.dirty = true;
@@ -1432,6 +1548,13 @@ impl App {
     }
     /// 各屏分别判断最大化状态，只有实际占位变化时才通知 Explorer 重新布局。
     fn fit_views(&mut self) {
+        if !cfg!(feature = "shot") && self.cfg.bar_max != 0 {
+            let f = unsafe { GetForegroundWindow() };
+            let id = f.0 as isize;
+            if id != 0 && id != self.fg && taskbar::pid_of(f) != std::process::id() {
+                self.refresh();
+            }
+        }
         let mut changed = false;
         self.each(|a| {
             let before = a.cfg.top_reserve(a.bar.blocked);
@@ -1462,13 +1585,12 @@ impl App {
             if self.cfg.dynamic_top() { self.bar.blocked = true; }
             return;
         }
-        let rect = |h: isize| { let mut r = RECT::default(); unsafe { let _ = GetWindowRect(tasks::hw(h), &mut r); } r };
         if self.cfg.bar_max != 0 {
-            let r = rect(self.fg);
-            let n = (self.fg, unsafe { IsZoomed(tasks::hw(self.fg)) }.as_bool(), [r.left, r.top, r.right, r.bottom]);
-            if n != self.fit { self.fit = n; self.over(); }
-            // 后面的窗口最大化、还原、最小化，前台窗口都没变，要单独看
-            if self.cfg.bar_max_any && self.back_max() != self.bar.back { self.over_one(); }
+            let n = self.bar_fit_state();
+            if self.bar.fit != Some(n) {
+                self.bar.fit = Some(n);
+                self.over_one();
+            }
         }
         if self.cfg.bar_dodge() {
             let b = self.bar_area();
@@ -1506,13 +1628,108 @@ impl App {
         self.any_win(|h, r| view::mon_of(h) == self.mon && (r.left <= s.left && r.right >= s.right && r.bottom >= s.bottom || unsafe { IsZoomed(tasks::hw(h)) }.as_bool()))
     }
 
-    /// 这块屏上最大化着的窗口，不管是不是在前台；0 没有
-    fn back_max(&self) -> isize {
-        self.wins.iter().map(|w| w.hwnd).find(|&h| {
-            let w = tasks::hw(h);
-            let big = unsafe { IsZoomed(w).as_bool() && IsWindowVisible(w).as_bool() && !IsIconic(w).as_bool() };
-            big && view::mon_of(h) == self.mon && tasks::cloaked(w) == 0
+    /// 判断窗口句柄 h 是否属于真实应用窗口（排除桌面、壁纸、系统壳与非任务栏工具窗）
+    fn is_bar_app_window(&self, h: isize) -> bool {
+        if h == 0 { return false; }
+        if self.wins.iter().any(|w| w.hwnd == h) { return true; }
+        let hw = tasks::hw(h);
+        if view::is_shell(&tasks::class_of(hw)) || is_desktop_window(hw) { return false; }
+        let ex = unsafe { GetWindowLongW(hw, GWL_EXSTYLE) as u32 };
+        let app = ex & WS_EX_APPWINDOW.0 != 0;
+        if !app && (ex & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) != 0) { return false; }
+        if !unsafe { GetPropW(hw, w!("ITaskList_Deleted")) }.0.is_null() { return false; }
+        let root = unsafe { GetAncestor(hw, GA_ROOTOWNER) }.0 as isize;
+        root != 0 && root != h && self.wins.iter().any(|w| w.hwnd == root)
+    }
+
+    /// 这块屏上最近用过、当前真正露在桌面之上的应用窗口；没有时为 0
+    fn recent_above_desktop(&self) -> isize {
+        let (low, bh) = (self.cfg.low(), (self.cfg.bar_total() * self.scale).round() as i32);
+        let edge = if low { self.screen.bottom - bh } else { self.screen.top + bh };
+        self.mru.iter().copied().find(|&h| {
+            if !self.wins.iter().any(|w| w.hwnd == h && w.mon == self.mon) { return false; }
+            let hw = tasks::hw(h);
+            if !unsafe { IsWindowVisible(hw).as_bool() && !IsIconic(hw).as_bool() } { return false; }
+            if tasks::cloaked(hw) != 0 || crate::fx::is_faded(hw) { return false; }
+            let Some(r) = visible_rect(hw) else { return false };
+            let y = bar_sample_y(r, self.screen, edge, low);
+            !matches!(bar_window_exposure(hw, r, self.screen, y, self.bar.surf.hwnd), BarExposure::HiddenByDesktop)
         }).unwrap_or(0)
+    }
+
+    /// 这块屏上最靠前的、实际可见的最大化（或贴边铺满）应用窗口；0 没有
+    fn back_max(&self) -> isize {
+        let (low, bh) = (self.cfg.low(), (self.cfg.bar_total() * self.scale).round() as i32);
+        let edge = if low { self.screen.bottom - bh } else { self.screen.top + bh };
+        let ordered = self.tasks.z_order.iter().copied()
+            .filter(|h| self.wins.iter().any(|w| w.hwnd == *h))
+            .chain(self.wins.iter().map(|w| w.hwnd).filter(|h| !self.tasks.z_order.contains(h)));
+        for h in ordered {
+            let w = tasks::hw(h);
+            let (vis, zoomed) = unsafe { (IsWindowVisible(w).as_bool() && !IsIconic(w).as_bool(), IsZoomed(w).as_bool()) };
+            if !vis || view::mon_of(h) != self.mon || tasks::cloaked(w) != 0 || crate::fx::is_faded(w) { continue; }
+            let Some(r) = visible_rect(w) else { continue };
+            if !covers_bar_edge(r, self.screen, edge, low, zoomed) { continue; }
+            let y = bar_sample_y(r, self.screen, edge, low);
+            if !matches!(bar_window_exposure(w, r, self.screen, y, self.bar.surf.hwnd), BarExposure::HiddenByDesktop) {
+                return h;
+            }
+        }
+        0
+    }
+
+    fn bar_fit_state(&self) -> BarFit {
+        let raw = self.front();
+        let front = if self.is_bar_app_window(raw) { raw } else { self.recent_above_desktop() };
+        let back = if self.cfg.bar_max_any { self.back_max() } else { 0 };
+        let (zoomed, cloaked, behind_desktop, rect) = if front != 0 {
+            let h = tasks::hw(front);
+            let r = visible_rect(h).unwrap_or_default();
+            let (low, bh) = (self.cfg.low(), (self.cfg.bar_total() * self.scale).round() as i32);
+            let edge = if low { self.screen.bottom - bh } else { self.screen.top + bh };
+            let y = bar_sample_y(r, self.screen, edge, low);
+            let behind = r.right > r.left && r.bottom > r.top
+                && matches!(bar_window_exposure(h, r, self.screen, y, self.bar.surf.hwnd), BarExposure::HiddenByDesktop);
+            (
+                unsafe { IsZoomed(h).as_bool() },
+                tasks::cloaked(h) != 0 || crate::fx::is_faded(h),
+                behind,
+                [r.left, r.top, r.right, r.bottom],
+            )
+        } else {
+            (false, false, false, [0; 4])
+        };
+        BarFit { raw, front, back, zoomed, cloaked, behind_desktop, rect }
+    }
+
+    /// 检查应用窗口 f 在当前屏上是否真实可见且贴合顶栏；符合时返回应设置的 bar.over
+    fn bar_over_for(&self, f: isize, k: u8) -> Option<(u8, u32)> {
+        if f == 0 { return None; }
+        let h = tasks::hw(f);
+        let (vis, zoomed) = unsafe {
+            (IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool(), IsZoomed(h).as_bool())
+        };
+        if !vis || tasks::cloaked(h) != 0 || crate::fx::is_faded(h) { return None; }
+        if view::mon_of(f) != self.mon { return None; }
+        let r = visible_rect(h)?;
+        let s = self.screen;
+        let (low, bh) = (self.cfg.low(), (self.cfg.bar_total() * self.scale).round() as i32);
+        let edge = if low { s.bottom - bh } else { s.top + bh };
+        if !covers_bar_edge(r, s, edge, low, zoomed) { return None; }
+        let y = bar_sample_y(r, s, edge, low);
+        let spans = match bar_window_exposure(h, r, s, y, self.bar.surf.hwnd) {
+            BarExposure::HiddenByDesktop => return None,
+            BarExposure::Visible(spans) => spans,
+        };
+        let c = if k == 2 {
+            // 仅从目标窗口未被遮挡的水平区间取色；整行被弹窗/浮窗挡住时沿用上次窗口颜色
+            crate::wall::row_spans(y, &spans)
+                .or_else(|| prev_match_color(self.bar.over))
+                .unwrap_or(0x202020)
+        } else {
+            0
+        };
+        Some((k, c))
     }
 
     /// 前台窗口最大化（或铺满到顶栏）时按设置改变顶栏颜色
@@ -1526,32 +1743,16 @@ impl App {
     }
     fn over_one(&mut self) {
         let k = self.cfg.bar_max;
-        let mut n = None;
-        let f = if k != 0 { self.front() } else { 0 };
-        self.bar.back = if k != 0 && self.cfg.bar_max_any { self.back_max() } else { 0 };
-        // 点了桌面、打开了开始菜单：看它们后面的窗口，否则没有最大化的窗口顶栏也会变色
-        let f = if f != 0 && view::is_shell(&tasks::class_of(tasks::hw(f))) { self.recent() } else { f };
-        if self.cfg.bar_on() && !self.full && f != 0 {
-            let h = tasks::hw(f);
-            let (s, mut r) = (self.screen, RECT::default());
-            let (low, bh) = (self.cfg.low(), (self.cfg.bar_total() * self.scale).round() as i32);
-            let edge = if low { s.bottom - bh } else { s.top + bh };
-            let (vis, zoomed) = unsafe { let _ = GetWindowRect(h, &mut r); (IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool(), IsZoomed(h).as_bool()) };
-            let here = view::mon_of(f) == self.mon;
-            if vis && here && (zoomed || (if low { r.bottom >= edge - 2 } else { r.top <= edge + 2 } && r.right - r.left >= (s.right - s.left) * 95 / 100)) {
-                // 跟随颜色：取紧挨着顶栏的几行；取不到时沿用上次
-                let c = if k == 2 { crate::wall::row(s.left, if low { r.bottom.min(edge) - 4 } else { r.top.max(edge) + 1 }, s.right - s.left).or(self.bar.over.map(|o| o.1)).unwrap_or(0x202020) } else { 0 };
-                n = Some((k, c));
-            }
+        if k == 0 || !self.cfg.bar_on() || self.full {
+            self.bar.back = 0;
+            if self.bar.over.take().is_some() { self.draw_bar(); }
+            return;
         }
-        // 前台是普通窗口，后面还有最大化的
-        if n.is_none() && self.bar.back != 0 && self.cfg.bar_on() && !self.full {
-            let (s, mut r) = (self.screen, RECT::default());
-            unsafe { let _ = GetWindowRect(tasks::hw(self.bar.back), &mut r); }
-            let bh = (self.cfg.bar_total() * self.scale).round() as i32;
-            let c = if k == 2 { crate::wall::row(s.left, if self.cfg.low() { r.bottom.min(s.bottom - bh) - 4 } else { r.top.max(s.top + bh) + 1 }, s.right - s.left).or(self.bar.over.map(|o| o.1)).unwrap_or(0x202020) } else { 0 };
-            n = Some((k, c));
-        }
+        self.bar.back = if self.cfg.bar_max_any { self.back_max() } else { 0 };
+        let raw = self.front();
+        // 桌面、壁纸、开始菜单与非应用工具窗不直接参与变色，改为查看它们后面最近露出的应用窗口
+        let f = if self.is_bar_app_window(raw) { raw } else { self.recent_above_desktop() };
+        let n = self.bar_over_for(f, k).or_else(|| self.bar_over_for(self.bar.back, k));
         if n != self.bar.over { self.bar.over = n; self.draw_bar(); }
     }
 
@@ -2551,7 +2752,10 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use super::{can_raise_panel, chain_coverage, transient, Kind, Obstruction, OverlayPass};
+    use super::{
+        bar_sample_y, can_raise_panel, chain_coverage, covers_bar_edge, pick_visible_rect, prev_match_color,
+        subtract_span, transient, Kind, Obstruction, OverlayPass,
+    };
     use crate::gfx::Coverage;
     use std::collections::HashMap;
     use windows::Win32::Foundation::{HWND, RECT};
@@ -2622,5 +2826,37 @@ mod tests {
         for ms in [1000, 2000, 5000, 15000, 30000] { assert_eq!(super::save_retry(&mut tries), Some(ms)); }
         assert_eq!(super::save_retry(&mut tries), None);
         assert_eq!(tries, 5);
+    }
+
+    #[test]
+    fn bar_edge_coverage_and_span_occlusion() {
+        let r = |left, top, right, bottom| RECT { left, top, right, bottom };
+        let screen = r(0, 0, 1920, 1080);
+        // 顶部最大化 / 贴边宽窗匹配；普通浮窗、跑出屏外大部分、悬在顶栏上方都不匹配
+        assert!(covers_bar_edge(r(0, 30, 1920, 1080), screen, 30, false, true));
+        assert!(covers_bar_edge(r(0, 30, 1920, 1080), screen, 30, false, false));
+        assert!(!covers_bar_edge(r(0, 200, 1920, 500), screen, 30, false, false));
+        assert!(!covers_bar_edge(r(0, -200, 1920, -10), screen, 30, false, false));
+        assert!(!covers_bar_edge(r(1800, 0, 3800, 1080), screen, 30, false, false));
+        // 底部栏模式同样校验垂直覆盖与水平交集
+        assert!(covers_bar_edge(r(0, 0, 1920, 1050), screen, 1050, true, false));
+        assert!(!covers_bar_edge(r(0, 1060, 1920, 1400), screen, 1050, true, false));
+        // 采样起点纵坐标紧挨着栏内侧且留出 ROWS 行不越出屏幕
+        assert_eq!(bar_sample_y(r(0, 30, 1920, 1080), screen, 30, false), 31);
+        assert_eq!(bar_sample_y(r(0, 0, 1920, 1050), screen, 1050, true), 1046);
+        assert_eq!(bar_sample_y(r(0, 1079, 1920, 1080), screen, 1079, false), 1077);
+        // DWM 扩展边框有效时去隐形边，滞后时回退到 GetWindowRect
+        assert_eq!(pick_visible_rect(r(-8, 22, 1928, 1088), Some(r(0, 30, 1920, 1080))), Some(r(0, 30, 1920, 1080)));
+        assert_eq!(pick_visible_rect(r(0, 0, 1920, 1080), Some(r(0, 0, 10, 10))), Some(r(0, 0, 1920, 1080)));
+        // 水平遮挡扣减：保留目标窗口左右露出的区间；全被挡住则为空
+        let mut spans = vec![(0, 1920)];
+        subtract_span(&mut spans, 500, 1400);
+        assert_eq!(spans, vec![(0, 500), (1400, 1920)]);
+        subtract_span(&mut spans, -100, 2000);
+        assert!(spans.is_empty());
+        // 只有模式 2 的上次颜色可以复用
+        assert_eq!(prev_match_color(Some((2, 0x202124))), Some(0x202124));
+        assert_eq!(prev_match_color(Some((1, 0))), None);
+        assert_eq!(prev_match_color(Some((3, 0))), None);
     }
 }

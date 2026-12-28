@@ -320,7 +320,13 @@ impl App {
     }
     /// 这块屏上最近用过、还露着的应用窗口；没有时为 0
     pub fn recent(&self) -> isize {
-        self.mru.iter().copied().find(|h| self.wins.iter().any(|w| w.hwnd == *h && w.mon == self.mon) && !unsafe { IsIconic(tasks::hw(*h)) }.as_bool() && !(self.cfg.desk_here && tasks::cloaked(tasks::hw(*h)) != 0)).unwrap_or(0)
+        self.mru.iter().copied().find(|h| {
+            let hw = tasks::hw(*h);
+            self.wins.iter().any(|w| w.hwnd == *h && w.mon == self.mon)
+                && unsafe { IsWindowVisible(hw).as_bool() && !IsIconic(hw).as_bool() }
+                && tasks::cloaked(hw) == 0
+                && !crate::fx::is_faded(hw)
+        }).unwrap_or(0)
     }
 
     /// 这块屏被全屏窗口占着时是哪个窗口；0 没有

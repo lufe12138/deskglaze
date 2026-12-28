@@ -61,6 +61,18 @@ pub fn bar_hide_to(bar_on: bool, autohide: bool, hide_when: u8, blocked: bool, m
     if bar_on && autohide && (hide_when == 0 || blocked) && !mouse && !busy { 1.0 } else { 0.0 }
 }
 
+/// 单块屏幕上次检查顶栏变色时的窗口状态快照，变化时才重新判定
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BarFit {
+    pub raw: isize,
+    pub front: isize,
+    pub back: isize,
+    pub zoomed: bool,
+    pub cloaked: bool,
+    pub behind_desktop: bool,
+    pub rect: [i32; 4],
+}
+
 pub struct Bar {
     pub surf: Surface,
     pub sensor: Surface,
@@ -74,6 +86,8 @@ pub struct Bar {
     pub over: Option<(u8, u32)>,
     /// 这块屏上最大化着的窗口，不管是不是在前台；0 没有，或者没开「后面有最大化的窗口时也算」
     pub back: isize,
+    /// 这块屏上次判断顶栏变色时的窗口状态，避免多屏互相覆盖或漏判桌面切换
+    pub fit: Option<BarFit>,
     /// 实际文字颜色：0 跟随主题 1 浅色 2 深色
     pub ink: u8,
     minute: u16,
@@ -103,7 +117,7 @@ impl Bar {
         let (surf, sensor) = (Surface::new(g, SURF_CLASS, false, scale)?, Surface::bare(SURF_CLASS, false, scale)?);
         for s in [&surf, &sensor] { crate::drop::watch(s.hwnd, false); }
         Ok(Bar {
-            surf, sensor, hits: vec![], hover: None, eq: None, sweep: Default::default(), over: None, back: 0, ink: 0, minute: 99, hold: None, carry: None, on_tray: None, plate: false, mouse: false, hide: 0.0, dirty: false, blocked: false, span: (0, 0), last: std::time::Instant::now(), tray: Default::default(),
+            surf, sensor, hits: vec![], hover: None, eq: None, sweep: Default::default(), over: None, back: 0, fit: None, ink: 0, minute: 99, hold: None, carry: None, on_tray: None, plate: false, mouse: false, hide: 0.0, dirty: false, blocked: false, span: (0, 0), last: std::time::Instant::now(), tray: Default::default(),
         })
     }
     pub fn minute_changed(&mut self) -> bool {
