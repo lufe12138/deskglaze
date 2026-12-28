@@ -398,6 +398,22 @@ impl Dock {
     }
     /// 内部坐标的矩形 → 窗口内的逻辑坐标
     fn out(pos: u8, h: f32, r: R) -> R { match pos { 0 => r, 1 => R::new(h - r.y - r.h, r.x, r.h, r.w), _ => R::new(r.y, r.x, r.h, r.w) } }
+    fn plate_rect(pos: u8, bounds: RECT, scale: f32, plate: R, hidden: bool) -> Option<RECT> {
+        if hidden || plate.w <= 0.0 || plate.h <= 0.0 || scale <= 0.0 { return None; }
+        let (bw, bh) = ((bounds.right - bounds.left) as f32 / scale, (bounds.bottom - bounds.top) as f32 / scale);
+        let h = if pos == 0 { bh } else { bw };
+        let r = Self::out(pos, h, plate);
+        let left = (bounds.left + (r.x * scale).floor() as i32).max(bounds.left);
+        let top = (bounds.top + (r.y * scale).floor() as i32).max(bounds.top);
+        let right = (bounds.left + ((r.x + r.w) * scale).ceil() as i32).min(bounds.right);
+        let bottom = (bounds.top + ((r.y + r.h) * scale).ceil() as i32).min(bounds.bottom);
+        (right > left && bottom > top).then_some(RECT { left, top, right, bottom })
+    }
+    /// Dock 当前实际画出的底板在屏幕上的物理矩形；完全收起或未显示时返回 None
+    pub fn visible_plate(&self) -> Option<RECT> {
+        if !self.surf.shown.get() { return None; }
+        Self::plate_rect(self.pos, self.surf.bounds(), self.surf.scale, self.plate, self.hidden())
+    }
 }
 
 /// 窗口是否真的压到区域上：窗口四周有几像素看不见的边框，擦边不算
@@ -1969,6 +1985,35 @@ mod tests {
         assert_eq!(hit_at(&rects, is_sep, 73.0, icon, gap, 140.0, 60.0), Some(0));
         assert_eq!(hit_at(&rects, is_sep, 73.0, icon, gap, 100.0 + 2.0 * cw + 30.0, 60.0), None);
         assert_eq!(hit_at(&rects, is_sep, 73.0, icon, gap, 100.0 + 2.0 * cw + 30.0, 85.0), Some(3));
+    }
+
+    #[test]
+    fn plate_rect_tracks_visibility_and_edges() {
+        let bot = RECT { left: 0, top: 928, right: 1920, bottom: 1048 };
+        // 底边全宽 Dock（dock_w = 100, margin = 0）：展开时覆盖底板范围，收起时不参与遮挡
+        assert_eq!(
+            Dock::plate_rect(0, bot, 1.0, R::new(0.0, 56.0, 1920.0, 64.0), false),
+            Some(RECT { left: 0, top: 984, right: 1920, bottom: 1048 })
+        );
+        assert_eq!(Dock::plate_rect(0, bot, 1.0, R::new(0.0, 180.0, 1920.0, 64.0), true), None);
+        // 滑出动画末尾底板已越出窗口下沿时不再遮挡
+        assert_eq!(Dock::plate_rect(0, bot, 1.0, R::new(0.0, 122.0, 1920.0, 64.0), false), None);
+        // 内容宽度 Dock（dock_w = 0）只扣减底板自身宽度；悬空 margin = 8 时留出下方缝隙
+        assert_eq!(
+            Dock::plate_rect(0, bot, 1.0, R::new(660.0, 48.0, 600.0, 64.0), false),
+            Some(RECT { left: 660, top: 976, right: 1260, bottom: 1040 })
+        );
+        // 左右两侧 Dock 按物理缩放映射
+        let left = RECT { left: 0, top: 48, right: 300, bottom: 1080 };
+        assert_eq!(
+            Dock::plate_rect(1, left, 1.5, R::new(100.0, 128.0, 400.0, 64.0), false),
+            Some(RECT { left: 12, top: 198, right: 108, bottom: 798 })
+        );
+        let right = RECT { left: 1620, top: 48, right: 1920, bottom: 1080 };
+        assert_eq!(
+            Dock::plate_rect(2, right, 1.5, R::new(100.0, 128.0, 400.0, 64.0), false),
+            Some(RECT { left: 1812, top: 198, right: 1908, bottom: 798 })
+        );
     }
 }
 

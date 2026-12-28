@@ -690,24 +690,39 @@ fn is_transparent_overlay(p: HWND) -> bool {
     false
 }
 
+struct BarOwn {
+    bar: HWND,
+    bar_sensor: HWND,
+    dock: HWND,
+    dock_sensor: HWND,
+    dock_plate: Option<RECT>,
+}
+
 /// 沿 Z 序向上检查窗口 h 在采样行 y 的可见性：
 /// - 若上方存在覆盖本屏的桌面窗口（Progman / 承载 SHELLDLL_DefView 的 WorkerW），说明处于显示桌面（Win+D），返回 HiddenByDesktop；
 /// - 否则扣掉上方可见不透明浮窗/面板在 y 行的遮挡区间，只留下 h 自己露出的水平范围。
-fn bar_window_exposure(h: HWND, win: RECT, screen: RECT, y: i32, bar_hwnd: HWND) -> BarExposure {
+///   本屏 Dock 按实际画出的底板范围扣减（收起时不扣减），并跳过近乎透明的边缘感应条。
+fn bar_window_exposure(h: HWND, win: RECT, screen: RECT, y: i32, own: &BarOwn) -> BarExposure {
     let mut spans = vec![(win.left.max(screen.left), win.right.min(screen.right))];
     let mut cur = h;
     for _ in 0..1024 {
         let Ok(p) = (unsafe { GetWindow(cur, GW_HWNDPREV) }) else { break };
         if p.0.is_null() || p == cur { break; }
         cur = p;
-        if p == bar_hwnd { continue; }
+        if p == own.bar || p == own.bar_sensor || p == own.dock_sensor { continue; }
         if !unsafe { IsWindowVisible(p).as_bool() && !IsIconic(p).as_bool() } { continue; }
         if tasks::cloaked(p) != 0 || crate::fx::is_faded(p) { continue; }
         if is_transparent_overlay(p) { continue; }
-        let Some(pr) = visible_rect(p) else { continue };
-        if is_desktop_window(p) && overlaps(pr, screen) {
-            return BarExposure::HiddenByDesktop;
-        }
+        let pr = if p == own.dock {
+            let Some(pr) = own.dock_plate else { continue };
+            pr
+        } else {
+            let Some(pr) = visible_rect(p) else { continue };
+            if is_desktop_window(p) && overlaps(pr, screen) {
+                return BarExposure::HiddenByDesktop;
+            }
+            pr
+        };
         if pr.top < y + crate::wall::ROWS && pr.bottom > y {
             subtract_span(&mut spans, pr.left, pr.right);
         }
@@ -1642,6 +1657,17 @@ impl App {
         root != 0 && root != h && self.wins.iter().any(|w| w.hwnd == root)
     }
 
+    fn bar_exposure(&self, h: HWND, win: RECT, y: i32) -> BarExposure {
+        let own = BarOwn {
+            bar: self.bar.surf.hwnd,
+            bar_sensor: self.bar.sensor.hwnd,
+            dock: self.dock.surf.hwnd,
+            dock_sensor: self.dock.sensor.hwnd,
+            dock_plate: self.dock.visible_plate(),
+        };
+        bar_window_exposure(h, win, self.screen, y, &own)
+    }
+
     /// 这块屏上最近用过、当前真正露在桌面之上的应用窗口；没有时为 0
     fn recent_above_desktop(&self) -> isize {
         let (low, bh) = (self.cfg.low(), (self.cfg.bar_total() * self.scale).round() as i32);
@@ -1653,7 +1679,7 @@ impl App {
             if tasks::cloaked(hw) != 0 || crate::fx::is_faded(hw) { return false; }
             let Some(r) = visible_rect(hw) else { return false };
             let y = bar_sample_y(r, self.screen, edge, low);
-            !matches!(bar_window_exposure(hw, r, self.screen, y, self.bar.surf.hwnd), BarExposure::HiddenByDesktop)
+            !matches!(self.bar_exposure(hw, r, y), BarExposure::HiddenByDesktop)
         }).unwrap_or(0)
     }
 
@@ -1671,7 +1697,7 @@ impl App {
             let Some(r) = visible_rect(w) else { continue };
             if !covers_bar_edge(r, self.screen, edge, low, zoomed) { continue; }
             let y = bar_sample_y(r, self.screen, edge, low);
-            if !matches!(bar_window_exposure(w, r, self.screen, y, self.bar.surf.hwnd), BarExposure::HiddenByDesktop) {
+            if !matches!(self.bar_exposure(w, r, y), BarExposure::HiddenByDesktop) {
                 return h;
             }
         }
@@ -1689,7 +1715,7 @@ impl App {
             let edge = if low { self.screen.bottom - bh } else { self.screen.top + bh };
             let y = bar_sample_y(r, self.screen, edge, low);
             let behind = r.right > r.left && r.bottom > r.top
-                && matches!(bar_window_exposure(h, r, self.screen, y, self.bar.surf.hwnd), BarExposure::HiddenByDesktop);
+                && matches!(self.bar_exposure(h, r, y), BarExposure::HiddenByDesktop);
             (
                 unsafe { IsZoomed(h).as_bool() },
                 tasks::cloaked(h) != 0 || crate::fx::is_faded(h),
@@ -1717,7 +1743,7 @@ impl App {
         let edge = if low { s.bottom - bh } else { s.top + bh };
         if !covers_bar_edge(r, s, edge, low, zoomed) { return None; }
         let y = bar_sample_y(r, s, edge, low);
-        let spans = match bar_window_exposure(h, r, s, y, self.bar.surf.hwnd) {
+        let spans = match self.bar_exposure(h, r, y) {
             BarExposure::HiddenByDesktop => return None,
             BarExposure::Visible(spans) => spans,
         };
@@ -1882,7 +1908,14 @@ impl App {
             }
             let d = match i { Some(i) => &self.rest[i].dock, None => &self.dock };
             if !d.dirty && !d.moving(&self.cfg) { continue; }
-            self.at_view(i, |a| { let was = a.dock.hidden(); a.dock.step(&a.cfg.o); if was != a.dock.hidden() { a.plug_tick(); } a.draw_dock(); });
+            self.at_view(i, |a| {
+                let was = a.dock.hidden();
+                a.dock.step(&a.cfg.o);
+                let flipped = was != a.dock.hidden();
+                if flipped { a.plug_tick(); }
+                a.draw_dock();
+                if flipped && a.cfg.bar_max == 2 { a.over_one(); }
+            });
         }
     }
 
