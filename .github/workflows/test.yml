@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths: ["src/**", "lang/**", "tests/**", "tools/**", "release.conf", "Cargo.*", "build.rs", ".cargo/**", ".github/**"]
   pull_request:
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
